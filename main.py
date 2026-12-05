@@ -1,165 +1,206 @@
-"""Undervisited Radar: rank Roblox games likeliest to pass 100k visits in 30 days.
+"""Undervisited Radar - which small games pass 100k visits in 30 days?
 
-Method (fitted on the kit's 12 practice snapshots, 12/12 passed at bar 0.4,
-mean score 0.77):
-  * Eligible games only (visits < 25,000).
-  * A breakout is a SMOOTH exponential grower: log-linear slope of daily
-    visits over the days with visits, with small residual noise around the
-    trend. One-day spikes have huge residuals and never broke out in practice.
-  * Project 30 days of growth at a damped rate (observed slope overstates
-    the sustained rate; short histories are shrunk harder), and score a game
-    by projected 30-day gain / visits still needed to reach 100k.
-  * Staying power (favorites share, session length) nudges the score.
-  * Week type comes from the platform drift of established (>=25k) games:
-    viral weeks drift up, no-breakout weeks drift down hard. On a
-    no-breakout week the answer is the empty list (worth full marks there);
-    quiet weeks get at most 3 picks, normal 6, viral 10. Extra weak picks
-    dilute the score, so selectivity beats filling slots -- except on viral
-    weeks, where the score denominator is capped at 10 ranks, so the last
-    slots are filled with the best remaining games at no cost when wrong.
-Deterministic, stdlib only, fast (<<2s on 340 games).
+Idea, checked against the kit's twelve practice snapshots:
+  A breakout looks like steady exponential growth, not a one-day spike.
+  So each eligible game (under 25,000 visits) gets a log-linear fit over
+  its nonzero daily counts. Smooth fits (small residuals, rises spread
+  across the last week, no single day carrying the week) are trusted;
+  spiky or flat games are not.
+  Trusted games are projected 30 days ahead at a damped growth rate -
+  the raw slope overstates what a game sustains, and a short history is
+  shrunk toward flat harder than a long one. The score is that projected
+  gain over the visits still needed to reach 100,000, nudged by staying
+  power: favorites share and average session length.
+  The kind of week is read off established games (25,000+ visits): their
+  median drift says whether the platform is rising, flat, or falling.
+  A falling platform means nothing breaks out, so the answer is empty.
+  Quiet weeks allow few picks and normal weeks a few more, because a
+  wrong extra pick dilutes the score; on a viral week ten picks cost
+  nothing extra, since the score denominator stops at ten ranks.
+
+Reads /input/<id>.in, writes {"ranked": [...]} to /output/<id>.out.
+Stdlib only, deterministic, well under the 2 second cap.
 """
 import json
 import math
 import os
 import sys
 
-SLOPE_MIN = 0.06
-RSD_MAX = 0.35
-UPS_MIN = 3
-SPIKE_MAX = 0.45
-AGE_MAX = 100
-DAMP = 0.6
-SHRINK_K = 10.0
-R_CAP = 0.15
-W_FAV = 2.0
-W_SESS = 0.5
-THRESH = 0.6
-PENALTY = 0.25  # distrust factor for games failing a gate (viral fill only)
-MAX_PICKS = {"viral": 10, "normal": 6, "quiet": 3}
+# Gates a game must pass to be trusted as a smooth grower.
+MIN_SLOPE = 0.06        # log-linear daily growth
+MAX_RESID = 0.35        # residual spread around the trend
+MIN_UPS = 3             # day-over-day rises in the last week
+MAX_SPIKE = 0.45        # largest day's share of the last week
+MAX_AGE = 100           # days since release
+
+# Projection shaping.
+DAMPING = 0.6           # fraction of the observed slope that sustains
+SHRINK_DAYS = 10.0      # history length at which shrinkage lifts
+RATE_CAP = 0.15         # fastest sustained daily rate credited
+FAV_WEIGHT = 2.0        # staying-power nudge from favorites share
+SESS_WEIGHT = 0.5       # staying-power nudge from session length
+PICK_BAR = 0.6          # projected gain / need required to pick
+FALLBACK_PENALTY = 0.25  # distrust factor, viral-week fill only
+PICK_LIMITS = {"quiet": 3, "normal": 6, "viral": 10}
 
 
-def median(xs):
-    s = sorted(xs)
-    n = len(s)
-    if n == 0:
+def median(values):
+    ordered = sorted(values)
+    count = len(ordered)
+    if count == 0:
         return 0.0
-    return s[n // 2] if n % 2 else 0.5 * (s[n // 2 - 1] + s[n // 2])
+    middle = count // 2
+    if count % 2:
+        return ordered[middle]
+    return 0.5 * (ordered[middle - 1] + ordered[middle])
 
 
-def game_features(g):
-    d = g["daily_visits"]
-    v = g["visits"]
-    nz = [i for i, x in enumerate(d) if x > 0]
-    n = len(nz)
-    if n == 0:
+def features(game):
+    """Trend shape of one game, or None when it has no visits at all.
+
+    Fields are read defensively: a missing or odd field must never crash
+    the run, because a crash loses the whole case while a defaulted
+    field only weakens one game's score.
+    """
+    daily = game.get("daily_visits") or []
+    live_days = [day for day, count in enumerate(daily) if count > 0]
+    if not live_days:
         return None
-    if n >= 3:
-        xs, ys = nz, [math.log(d[i] + 1) for i in nz]
-        mx = sum(xs) / n
-        my = sum(ys) / n
-        den = sum((x - mx) ** 2 for x in xs)
-        slope = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / den if den else 0.0
-        resid = [y - (my + slope * (x - mx)) for x, y in zip(xs, ys)]
-        rsd = math.sqrt(sum(r * r for r in resid) / len(resid))
+    if len(live_days) >= 3:
+        xs = live_days
+        ys = [math.log(daily[day] + 1) for day in live_days]
+        mean_x = sum(xs) / len(xs)
+        mean_y = sum(ys) / len(ys)
+        spread = sum((x - mean_x) ** 2 for x in xs)
+        if spread:
+            slope = sum((x - mean_x) * (y - mean_y)
+                        for x, y in zip(xs, ys)) / spread
+        else:
+            slope = 0.0
+        resid = [y - (mean_y + slope * (x - mean_x))
+                 for x, y in zip(xs, ys)]
+        resid_sd = math.sqrt(sum(r * r for r in resid) / len(resid))
     else:
-        slope, rsd = 0.0, 0.0
-    rec = d[-7:]  # recent week (or whole series when shorter, e.g. ex1)
-    s = sum(rec)
-    spike = (max(rec) / s) if s else 0.0
-    ups = sum(1 for t in range(1, len(rec)) if rec[t] > rec[t - 1])
-    level = sum(d[i] for i in nz[-3:]) / len(nz[-3:])
+        slope, resid_sd = 0.0, 0.0
+    recent = daily[-7:]
+    recent_total = sum(recent)
+    spike_share = max(recent) / recent_total if recent_total else 0.0
+    rises = sum(1 for t in range(1, len(recent)) if recent[t] > recent[t - 1])
+    tail = live_days[-3:]
+    level = sum(daily[day] for day in tail) / len(tail)
+    visits = game.get("visits", 0)
+    fav_share = game.get("favorites", 0) / visits if visits else 0.0
     return {
-        "slope": slope, "rsd": rsd, "spike": spike, "ups": ups,
-        "level": level, "n": n,
-        "favr": g["favorites"] / v if v else 0.0,
-        "sess": g["avg_session_min"], "age": g["days_since_release"],
-        "need": 100000 - v,
+        "slope": slope,
+        "resid_sd": resid_sd,
+        "spike_share": spike_share,
+        "rises": rises,
+        "level": level,
+        "live_days": len(live_days),
+        "fav_share": min(1.0, max(0.0, fav_share)),
+        "session": game.get("avg_session_min", 0.0),
+        "age": game.get("days_since_release", 0),
+        "need": max(1, 100000 - visits),
     }
 
 
-def week_type(games):
-    """Platform drift from established games (>=25k visits)."""
-    grows, slopes = [], []
-    for g in games:
-        if g["visits"] < 25000:
+def week_kind(games):
+    """Platform drift, from established games only."""
+    growths, slopes = [], []
+    for game in games:
+        if game.get("visits", 0) < 25000:
             continue
-        d = g["daily_visits"]
-        half = len(d) // 2
+        daily = game.get("daily_visits") or []
+        half = len(daily) // 2
         if half == 0:
             continue
-        rec = sum(d[half:]) / (len(d) - half)
-        pri = sum(d[:half]) / half
-        grows.append(rec / pri if pri else 1.0)
-        f = game_features(g)
-        if f:
-            slopes.append(f["slope"])
-    if not grows:
+        earlier = sum(daily[:half]) / half
+        later = sum(daily[half:]) / (len(daily) - half)
+        growths.append(later / earlier if earlier else 1.0)
+        feat = features(game)
+        if feat is not None:
+            slopes.append(feat["slope"])
+    if not growths:
         return "normal"
-    gm, sm = median(grows), median(slopes)
-    if gm < 0.89 and sm < -0.018:
+    drift, slope = median(growths), median(slopes)
+    if drift < 0.89 and slope < -0.018:
         return "none"
-    if gm >= 1.12:
+    if drift >= 1.12:
         return "viral"
-    if gm >= 0.98:
+    if drift >= 0.98:
         return "normal"
     return "quiet"
 
 
+def projected_gain(feat):
+    """Visits expected over the next 30 days at the damped rate."""
+    shrink = min(1.0, feat["live_days"] / SHRINK_DAYS)
+    rate = min(feat["slope"] * DAMPING * shrink, RATE_CAP)
+    if rate <= 1e-9:
+        return feat["level"] * 30.0
+    step = math.exp(rate)
+    return feat["level"] * step * (math.exp(30 * rate) - 1.0) / (step - 1.0)
+
+
 def rank(snapshot):
     games = snapshot.get("games", [])
-    wt = week_type(games)
-    if wt == "none":
+    kind = week_kind(games)
+    if kind == "none":
         return []
     scored = []
-    for g in games:
-        if g["visits"] >= 25000:
+    for game in games:
+        if game.get("visits", 0) >= 25000 or not game.get("id"):
             continue
-        f = game_features(g)
-        if f is None:
+        feat = features(game)
+        if feat is None:
             continue
-        shrink = min(1.0, f["n"] / SHRINK_K)
-        r = min(f["slope"] * DAMP * shrink, R_CAP)
-        if r <= 1e-9:
-            p30 = f["level"] * 30.0
-        else:
-            p30 = f["level"] * math.exp(r) * (math.exp(30 * r) - 1.0) / (math.exp(r) - 1.0)
-        mod = 1.0 + W_FAV * max(0.0, f["favr"] - 0.04) \
-            + W_SESS * max(0.0, f["sess"] - 10.0) / 20.0
-        base = (p30 * mod) / f["need"]
-        gated = (f["age"] < AGE_MAX and f["slope"] >= SLOPE_MIN
-                 and f["rsd"] <= RSD_MAX and f["ups"] >= UPS_MIN
-                 and f["spike"] <= SPIKE_MAX)
-        score = base if gated else base * PENALTY
-        scored.append((score, gated, g["id"]))
-    # Gated growers first by score; penalised fallback games only fill
-    # leftover slots (viral weeks: denominator capped at 10 ranks, so a
-    # 9th/10th pick costs nothing when wrong).
-    scored.sort(key=lambda t: (0 if t[1] else 1, -t[0]))
-    if wt == "viral":
-        return [gid for _, _, gid in scored[:10]]
-    return [gid for s, gated, gid in scored if gated and s >= THRESH][:MAX_PICKS[wt]]
+        staying = (1.0
+                   + FAV_WEIGHT * max(0.0, feat["fav_share"] - 0.04)
+                   + SESS_WEIGHT * max(0.0, feat["session"] - 10.0) / 20.0)
+        base = projected_gain(feat) * staying / feat["need"]
+        trusted = (feat["age"] < MAX_AGE
+                   and feat["slope"] >= MIN_SLOPE
+                   and feat["resid_sd"] <= MAX_RESID
+                   and feat["rises"] >= MIN_UPS
+                   and feat["spike_share"] <= MAX_SPIKE)
+        score = base if trusted else base * FALLBACK_PENALTY
+        scored.append((score, trusted, game["id"]))
+    # Trusted growers first, best score first; untrusted games only fill
+    # spare viral-week slots, where a wrong tail pick costs nothing.
+    scored.sort(key=lambda row: (0 if row[1] else 1, -row[0]))
+    # A repeated id would fail the whole test, so picks are de-duplicated
+    # in rank order even though snapshot ids are meant to be unique.
+    seen, ordered = set(), []
+    for score, trusted, game_id in scored:
+        if game_id not in seen:
+            seen.add(game_id)
+            ordered.append((score, trusted, game_id))
+    if kind == "viral":
+        return [game_id for _, _, game_id in ordered[:10]]
+    picks = [game_id for score, trusted, game_id in ordered
+             if trusted and score >= PICK_BAR]
+    return picks[:PICK_LIMITS[kind]]
 
 
 def main():
-    inp_path, out_path = None, None
+    input_path = output_path = None
     if os.path.isdir("/input"):
-        ins = sorted(f for f in os.listdir("/input") if f.endswith(".in"))
-        if ins:
-            inp_path = os.path.join("/input", ins[0])
-            stem = ins[0][:-3]
-            out_path = os.path.join("/output", stem + ".out")
-    if inp_path:
-        with open(inp_path, "r", encoding="utf-8") as fh:
-            snapshot = json.load(fh)
+        names = sorted(name for name in os.listdir("/input")
+                       if name.endswith(".in"))
+        if names:
+            input_path = os.path.join("/input", names[0])
+            output_path = os.path.join("/output", names[0][:-3] + ".out")
+    if input_path:
+        # utf-8-sig so a leading byte-order mark cannot break the parse.
+        with open(input_path, "r", encoding="utf-8-sig") as handle:
+            snapshot = json.load(handle)
     else:
         snapshot = json.load(sys.stdin)
-    ranked = rank(snapshot)
-    text = json.dumps({"ranked": ranked})
-    if out_path:
+    text = json.dumps({"ranked": rank(snapshot)})
+    if output_path:
         os.makedirs("/output", exist_ok=True)
-        with open(out_path, "w", encoding="utf-8") as fh:
-            fh.write(text + "\n")
+        with open(output_path, "w", encoding="utf-8") as handle:
+            handle.write(text + "\n")
     sys.stdout.write(text + "\n")
 
 
